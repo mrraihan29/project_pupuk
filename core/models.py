@@ -2,6 +2,10 @@ from django.db import models
 from django.utils import timezone
 from django.conf import settings
 from decimal import Decimal
+from django.core.validators import MinValueValidator
+
+# Single rule home for "> 0" (all target fields have decimal_places=2). DB CheckConstraints are the truth.
+positive_decimal = MinValueValidator(Decimal('0.01'), message='Nilai harus lebih dari 0.')
 
 # 1. MASTER COMPANY PROFILE (Singleton)
 class CompanyProfile(models.Model):
@@ -115,7 +119,7 @@ class KiosAllocation(models.Model):
     year = models.IntegerField("Tahun Anggaran", default=timezone.now().year)
     jenis_pupuk = models.ForeignKey(JenisPupuk, on_delete=models.CASCADE, verbose_name="Jenis Pupuk")
     
-    quota_original = models.DecimalField("Jatah Awal (Ton)", max_digits=10, decimal_places=2, default=Decimal('0'))
+    quota_original = models.DecimalField("Jatah Awal (Ton)", max_digits=10, decimal_places=2, default=Decimal('0'), validators=[positive_decimal])
     quota_remaining = models.DecimalField("Sisa Kuota (Ton)", max_digits=10, decimal_places=2, default=Decimal('0'))
 
     @property
@@ -133,6 +137,10 @@ class KiosAllocation(models.Model):
             models.CheckConstraint(
                 check=models.Q(quota_remaining__gte=Decimal('0')),
                 name='quota_remaining_non_negative',
+            ),
+            models.CheckConstraint(
+                check=models.Q(quota_original__gt=Decimal('0')),
+                name='quota_original_positive',
             ),
         ]
 
@@ -155,8 +163,8 @@ class FertilizerPrice(models.Model):
     jenis_pupuk = models.ForeignKey(JenisPupuk, on_delete=models.CASCADE, verbose_name="Jenis Pupuk")
     kabupaten = models.ForeignKey(Kabupaten, on_delete=models.PROTECT, related_name='fertilizer_prices')
     # Simpan harga per ton agar konsisten dengan tampilan dan laporan
-    price_buy = models.DecimalField("Harga Tebus (Per Ton)", max_digits=15, decimal_places=2)
-    price_sell = models.DecimalField("Harga Jual (Per Ton)", max_digits=15, decimal_places=2)
+    price_buy = models.DecimalField("Harga Tebus (Per Ton)", max_digits=15, decimal_places=2, validators=[positive_decimal])
+    price_sell = models.DecimalField("Harga Jual (Per Ton)", max_digits=15, decimal_places=2, validators=[positive_decimal])
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
@@ -166,3 +174,7 @@ class FertilizerPrice(models.Model):
     class Meta:
         verbose_name_plural = "Master Harga Pupuk"
         unique_together = ('jenis_pupuk', 'kabupaten')
+        constraints = [
+            models.CheckConstraint(check=models.Q(price_buy__gt=Decimal('0')), name='price_buy_positive'),
+            models.CheckConstraint(check=models.Q(price_sell__gt=Decimal('0')), name='price_sell_positive'),
+        ]

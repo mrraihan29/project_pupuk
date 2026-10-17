@@ -406,16 +406,23 @@ def master_data_pupuk(request):
             'selected_kabupaten': '',
         })
 
-    # Pastikan tiap jenis punya harga untuk kabupaten terpilih
-    for jp in pupuk_list:
-        FertilizerPrice.objects.get_or_create(
-            jenis_pupuk=jp,
-            kabupaten=kab_scope,
-            defaults={'price_buy': Decimal('0'), 'price_sell': Decimal('0')}
-        )
+    # No writes on GET: jenis without a price render as empty extra forms and are created on save.
+    price_qs = (FertilizerPrice.objects.filter(jenis_pupuk__in=pupuk_list, kabupaten=kab_scope)
+                .select_related('jenis_pupuk', 'kabupaten').order_by('jenis_pupuk__name'))
+    priced = set(price_qs.values_list('jenis_pupuk_id', flat=True))
+    missing = sorted((jp for jp in pupuk_list if jp.id not in priced), key=lambda jp: jp.pk)
+    PriceFormSet = modelformset_factory(FertilizerPrice, form=HargaPupukForm, extra=len(missing),
+                                        max_num=len(pupuk_list), validate_max=True)
 
-    price_qs = FertilizerPrice.objects.filter(jenis_pupuk__in=pupuk_list, kabupaten=kab_scope)
-    price_qs = price_qs.select_related('jenis_pupuk', 'kabupaten').order_by('jenis_pupuk__name')
+    def make_price_formset(data=None):
+        fs = PriceFormSet(data, queryset=price_qs, prefix='prices',
+                          initial=[{'kabupaten': kab_scope.pk}] * len(missing))
+        for f in fs.forms:  # a tampered hidden kabupaten cannot move a price to another kabupaten
+            f.fields['kabupaten'].queryset = Kabupaten.objects.filter(pk=kab_scope.pk)
+        for f, jp in zip(fs.extra_forms, missing):
+            f.instance.jenis_pupuk = jp
+            f.instance.kabupaten = kab_scope
+        return fs
 
     action = request.POST.get('action') if request.method == 'POST' else None
 
@@ -425,8 +432,12 @@ def master_data_pupuk(request):
         edit_target = get_object_or_404(JenisPupuk, pk=edit_id)
 
     if action == 'update_prices':
-        price_formset = PriceFormSet(request.POST, queryset=price_qs, prefix='prices')
+        price_formset = make_price_formset(request.POST)
         jenis_form = JenisPupukForm(prefix='jenis', instance=edit_target)
+        # extra forms map to jenis by position; a price added by someone else since GET shifts them
+        if request.POST.get('prices-INITIAL_FORMS') != str(price_qs.count()):
+            messages.error(request, "Data harga berubah, muat ulang halaman.")
+            return redirect('master_data_pupuk')
         if price_formset.is_valid():
             price_formset.save()
             messages.success(request, "Harga pupuk berhasil diperbarui.")
@@ -435,14 +446,9 @@ def master_data_pupuk(request):
 
     elif action == 'create_jenis':
         jenis_form = JenisPupukForm(request.POST, prefix='jenis')
-        price_formset = PriceFormSet(queryset=price_qs, prefix='prices')
+        price_formset = make_price_formset()
         if jenis_form.is_valid():
-            jenis = jenis_form.save()
-            FertilizerPrice.objects.get_or_create(
-                jenis_pupuk=jenis,
-                kabupaten=kab_scope,
-                defaults={'price_buy': Decimal('0'), 'price_sell': Decimal('0')}
-            )
+            jenis_form.save()
             messages.success(request, "Jenis pupuk berhasil ditambahkan.")
             return redirect('master_data_pupuk')
         messages.error(request, "Periksa input jenis pupuk yang bertanda merah.")
@@ -451,7 +457,7 @@ def master_data_pupuk(request):
         jenis_id = request.POST.get('jenis_id')
         target = get_object_or_404(JenisPupuk, pk=jenis_id)
         jenis_form = JenisPupukForm(request.POST, prefix='jenis', instance=target)
-        price_formset = PriceFormSet(queryset=price_qs, prefix='prices')
+        price_formset = make_price_formset()
         if jenis_form.is_valid():
             jenis_form.save()
             messages.success(request, "Jenis pupuk diperbarui.")
@@ -496,7 +502,7 @@ def master_data_pupuk(request):
         return redirect('master_data_pupuk')
 
     else:
-        price_formset = PriceFormSet(queryset=price_qs, prefix='prices')
+        price_formset = make_price_formset()
         jenis_form = JenisPupukForm(prefix='jenis', instance=edit_target)
 
     # Set kabupaten tetap untuk setiap form dalam formset

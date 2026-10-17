@@ -5,17 +5,17 @@ from decimal import Decimal
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
-from django.db import transaction, IntegrityError
+from django.db import transaction, IntegrityError, OperationalError
 from django.db.models import Sum, Prefetch
 from django.utils import timezone
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponseForbidden
 from django.template.loader import render_to_string
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from xhtml2pdf import pisa
 
 # Import Models & Forms Baru
 from .models import SalesOrder, SalesOrderAllocation, Distribution, DistributionItem, WarehouseTransfer, StockCard, OrderNote, OrderNoteItem
-from .signals import recompute_stock_balance
+from .signals import recompute_stock_balance, lock_sales_orders
 from .forms import (
     SalesOrderForm, AllocationFormSet, 
     DistributionForm, DistributionItemFormSet,
@@ -24,6 +24,7 @@ from .forms import (
 )
 from django.core.exceptions import ValidationError
 from core.models import CompanyProfile, JenisPupuk, Kios, Kabupaten, KiosAllocation
+from core.decorators import owner_required
 from core.utils import scope_by_kabupaten, get_scope_kabupaten, get_price_for, get_company_profile
 
 # ==========================================
@@ -135,9 +136,19 @@ def so_edit(request, pk):
             try:
                 with transaction.atomic():
                     form.save()
-                    formset.save()
+                    # Increases first, then decreases, then deletions: every intermediate total
+                    # stays >= the final total, so check_so_balance only rejects a real reduction.
+                    before = {a.pk: a.tonnage for a in so.allocations.all()}
+                    objs = formset.save(commit=False)
+                    objs.sort(key=lambda a: a.tonnage - before.get(a.pk, 0), reverse=True)
+                    for a in objs:
+                        a.save()
+                    for a in formset.deleted_objects:
+                        a.delete()
                 messages.success(request, f"Penebusan SO {so.so_number} berhasil diperbarui!")
                 return redirect('so_list')
+            except ValueError as e:  # check_so_balance: total below what is already used
+                messages.error(request, str(e))
             except Exception as e:
                 messages.error(request, f"Terjadi kesalahan: {e}")
         else:
@@ -163,7 +174,10 @@ def so_tracker(request, pk):
     Pop-up / Modal partial view untuk melacak perjalanan stok SO.
     """
     so = get_object_or_404(SalesOrder.objects.select_related('jenis_pupuk'), pk=pk)
-    
+    kab = get_scope_kabupaten(request)
+    if kab and not so.allocations.filter(kecamatan__kabupaten=kab).exists():
+        return HttpResponseForbidden("Akses ditolak untuk kabupaten lain.")
+
     # Ambil Riwayat
     history = []
     
@@ -284,6 +298,9 @@ def transfer_edit(request, pk):
         if form.is_valid():
             try:
                 with transaction.atomic():
+                    # Lock first so pre_save (cache_old_transfer) reads the old state under the lock.
+                    old_so_id = WarehouseTransfer.objects.values_list('source_so_id', flat=True).get(pk=pk)
+                    lock_sales_orders([old_so_id, transfer.source_so_id])  # old + (form-mutated) new SO
                     form.save()
                 messages.success(request, "Data transfer berhasil diperbarui!")
                 return redirect('transfer_list')
@@ -303,6 +320,17 @@ def transfer_edit(request, pk):
 # ==========================================
 # 3. MODUL DISTRIBUSI (SURAT JALAN)
 # ==========================================
+
+
+def _save_error(exc):
+    """Message for an OperationalError during an SJ save; deadlock (40P01) gets a retry hint."""
+    # ponytail: two multi-jenis SJs on disjoint SOs saved at the same instant in opposite jenis
+    # order can deadlock on StockCard rows (recompute_stock_balance locks the whole ledger per
+    # jenis). Postgres aborts one, everything rolls back, user retries. Upgrade path: incremental
+    # balance instead of full-ledger recompute.
+    if getattr(exc.__cause__, 'pgcode', None) == '40P01':
+        return "Transaksi bersamaan terdeteksi, silakan simpan ulang."
+    return f"Gagal Simpan: {exc}"
 
 
 def validate_distribution_items(kios, dist_date, items_clean, existing_items=None):
@@ -512,30 +540,31 @@ def distribution_create(request):
                     'open_order_items': open_order_items,
                 })
             try:
-                validate_distribution_items(form.cleaned_data['kios'], form.cleaned_data['date'], items_clean)
+                with transaction.atomic():
+                    lock_sales_orders([f['source_so'].pk for f in items_clean if f.get('source_so')])
+                    validate_distribution_items(form.cleaned_data['kios'], form.cleaned_data['date'], items_clean)
+                    dist = form.save(commit=False)
+                    # Legacy header fields diisi dari item pertama untuk kompatibilitas lama
+                    first = items_clean[0]
+                    dist.source_type = first['source_type']
+                    dist.jenis_pupuk = first['jenis_pupuk']
+                    dist.tonnage = sum(i['tonnage'] for i in items_clean)
+                    dist.source_so = first.get('source_so')
+                    dist.save()
+
+                    formset.instance = dist
+                    formset.save()
+
+                messages.success(request, f"Surat Jalan {dist.no_surat_jalan} berhasil diterbitkan.")
+                return redirect('distribution_list')
             except ValidationError as exc:
                 messages.error(request, exc.message)
-            else:
-                try:
-                    with transaction.atomic():
-                        dist = form.save(commit=False)
-                        # Legacy header fields diisi dari item pertama untuk kompatibilitas lama
-                        first = items_clean[0]
-                        dist.source_type = first['source_type']
-                        dist.jenis_pupuk = first['jenis_pupuk']
-                        dist.tonnage = sum(i['tonnage'] for i in items_clean)
-                        dist.source_so = first.get('source_so')
-                        dist.save()
-
-                        formset.instance = dist
-                        formset.save()
-
-                    messages.success(request, f"Surat Jalan {dist.no_surat_jalan} berhasil diterbitkan.")
-                    return redirect('distribution_list')
-                except IntegrityError:
-                    messages.error(request, "Kuota atau stok tidak mencukupi (transaksi lain mungkin baru saja memotong). Silakan coba lagi.")
-                except Exception as e:
-                    messages.error(request, f"Gagal Simpan: {e}")
+            except IntegrityError:
+                messages.error(request, "Kuota atau stok tidak mencukupi (transaksi lain mungkin baru saja memotong). Silakan coba lagi.")
+            except OperationalError as e:
+                messages.error(request, _save_error(e))
+            except Exception as e:
+                messages.error(request, f"Gagal Simpan: {e}")
         else:
             messages.error(request, "Form tidak valid. Periksa kolom yang bertanda merah.")
     else:
@@ -620,59 +649,67 @@ def distribution_edit(request, pk):
                 messages.error(request, "Minimal satu item pupuk diperlukan.")
             else:
                 try:
-                    validate_distribution_items(
-                        form.cleaned_data['kios'],
-                        form.cleaned_data['date'],
-                        items_clean,
-                        existing_items=existing_items,
-                    )
+                    # Snapshot kios/year SEBELUM form.save() mengubah instance
+                    old_kios_id = dist.kios_id
+                    old_year = dist.date.year
+
+                    with transaction.atomic():
+                        lock_sales_orders(
+                            [f['source_so'].pk for f in items_clean if f.get('source_so')]
+                            + [i.source_so_id for i in existing_items]
+                        )
+                        validate_distribution_items(
+                            form.cleaned_data['kios'],
+                            form.cleaned_data['date'],
+                            items_clean,
+                            existing_items=existing_items,
+                        )
+                        dist_obj = form.save(commit=False)
+                        first = items_clean[0]
+                        dist_obj.source_type = first['source_type']
+                        dist_obj.jenis_pupuk = first['jenis_pupuk']
+                        dist_obj.tonnage = sum(i['tonnage'] for i in items_clean)
+                        dist_obj.source_so = first.get('source_so')
+                        dist_obj.save()
+                        # ponytail: items save in form order; moving tonnage between two items of
+                        # the same fully used SO (5+5 -> 8+2) can be falsely rejected when the
+                        # increasing item saves first (safe, user retries in two steps). Upgrade:
+                        # save decreasing items first via formset.save(commit=False).
+                        formset.save()
+
+                        # ── KOREKSI KUOTA: Jika kios atau tahun berubah ──
+                        # Signal per-item menggunakan distribution.kios (baru)
+                        # untuk restore kuota lama — ini salah jika kios berubah.
+                        # Koreksi: transfer kuota dari kios/tahun baru ke lama.
+                        new_kios_id = dist_obj.kios_id
+                        new_year = dist_obj.date.year
+                        if old_kios_id != new_kios_id or old_year != new_year:
+                            for old_item in existing_items:
+                                jid = old_item.jenis_pupuk_id
+                                # Kembalikan ke alokasi kios/tahun LAMA
+                                alloc_old = KiosAllocation.objects.select_for_update().filter(
+                                    kios_id=old_kios_id, jenis_pupuk_id=jid, year=old_year
+                                ).first()
+                                if alloc_old:
+                                    alloc_old.quota_remaining += old_item.tonnage
+                                    alloc_old.save(update_fields=['quota_remaining'])
+                                # Balik koreksi salah di alokasi kios/tahun BARU
+                                alloc_new = KiosAllocation.objects.select_for_update().filter(
+                                    kios_id=new_kios_id, jenis_pupuk_id=jid, year=new_year
+                                ).first()
+                                if alloc_new:
+                                    alloc_new.quota_remaining -= old_item.tonnage
+                                    alloc_new.save(update_fields=['quota_remaining'])
+                    messages.success(request, f"Surat Jalan {dist.no_surat_jalan} berhasil diperbarui.")
+                    return redirect('distribution_list')
                 except ValidationError as exc:
                     messages.error(request, exc.message)
-                else:
-                    try:
-                        # Snapshot kios/year SEBELUM form.save() mengubah instance
-                        old_kios_id = dist.kios_id
-                        old_year = dist.date.year
-
-                        with transaction.atomic():
-                            dist_obj = form.save(commit=False)
-                            first = items_clean[0]
-                            dist_obj.source_type = first['source_type']
-                            dist_obj.jenis_pupuk = first['jenis_pupuk']
-                            dist_obj.tonnage = sum(i['tonnage'] for i in items_clean)
-                            dist_obj.source_so = first.get('source_so')
-                            dist_obj.save()
-                            formset.save()
-
-                            # ── KOREKSI KUOTA: Jika kios atau tahun berubah ──
-                            # Signal per-item menggunakan distribution.kios (baru)
-                            # untuk restore kuota lama — ini salah jika kios berubah.
-                            # Koreksi: transfer kuota dari kios/tahun baru ke lama.
-                            new_kios_id = dist_obj.kios_id
-                            new_year = dist_obj.date.year
-                            if old_kios_id != new_kios_id or old_year != new_year:
-                                for old_item in existing_items:
-                                    jid = old_item.jenis_pupuk_id
-                                    # Kembalikan ke alokasi kios/tahun LAMA
-                                    alloc_old = KiosAllocation.objects.select_for_update().filter(
-                                        kios_id=old_kios_id, jenis_pupuk_id=jid, year=old_year
-                                    ).first()
-                                    if alloc_old:
-                                        alloc_old.quota_remaining += old_item.tonnage
-                                        alloc_old.save(update_fields=['quota_remaining'])
-                                    # Balik koreksi salah di alokasi kios/tahun BARU
-                                    alloc_new = KiosAllocation.objects.select_for_update().filter(
-                                        kios_id=new_kios_id, jenis_pupuk_id=jid, year=new_year
-                                    ).first()
-                                    if alloc_new:
-                                        alloc_new.quota_remaining -= old_item.tonnage
-                                        alloc_new.save(update_fields=['quota_remaining'])
-                        messages.success(request, f"Surat Jalan {dist.no_surat_jalan} berhasil diperbarui.")
-                        return redirect('distribution_list')
-                    except IntegrityError:
-                        messages.error(request, "Kuota atau stok tidak mencukupi. Silakan coba lagi.")
-                    except Exception as e:
-                        messages.error(request, f"Gagal Simpan: {e}")
+                except IntegrityError:
+                    messages.error(request, "Kuota atau stok tidak mencukupi. Silakan coba lagi.")
+                except OperationalError as e:
+                    messages.error(request, _save_error(e))
+                except Exception as e:
+                    messages.error(request, f"Gagal Simpan: {e}")
         else:
             messages.error(request, "Form tidak valid. Periksa kolom yang bertanda merah.")
     else:
@@ -708,7 +745,7 @@ def distribution_edit(request, pk):
 # ==========================================
 # 4. MODUL KARTU STOK & OPNAME
 # ==========================================
-@login_required
+@owner_required
 def stock_card_list(request):
     """
     Kartu Stok (Ledger) dengan Running Balance, enriched data, dan
@@ -933,7 +970,7 @@ def _enrich_stock_cards(cards):
             )
 
 
-@login_required
+@owner_required
 def stock_card_export_physical(request):
     """Export PDF stok per bulan (fisik atau virtual)."""
     stock_type = request.GET.get('stock', 'PHYSICAL')
@@ -1008,8 +1045,7 @@ def stock_card_export_physical(request):
 
     return response
 
-@login_required
-@user_passes_test(lambda u: u.is_staff)
+@owner_required
 def stock_opname(request):
     """
     Input penyesuaian stok manual (ADJUST) dari hasil opname fisik.
@@ -1134,8 +1170,11 @@ def order_note_list(request):
 @login_required
 def order_note_create(request):
     kab = get_scope_kabupaten(request)
+    form = OrderNoteForm(request.POST if request.method == 'POST' else None)
+    if kab:  # restrict choices BEFORE validation so a tampered POST cannot pick another kabupaten
+        form.fields['kecamatan'].queryset = form.fields['kecamatan'].queryset.filter(kabupaten=kab)
+        form.fields['kios'].queryset = form.fields['kios'].queryset.filter(kecamatan__kabupaten=kab)
     if request.method == 'POST':
-        form = OrderNoteForm(request.POST)
         formset = OrderNoteItemFormSet(request.POST, prefix='items')
         kios_qs = Kios.objects.filter(is_active=True)
         if kab:
@@ -1163,16 +1202,11 @@ def order_note_create(request):
         else:
             messages.error(request, "Periksa input yang bertanda merah.")
     else:
-        form = OrderNoteForm()
         formset = OrderNoteItemFormSet(prefix='items')
         kios_qs = Kios.objects.filter(is_active=True)
         if kab:
             kios_qs = kios_qs.filter(kecamatan__kabupaten=kab)
         kios_data = list(kios_qs.values('id', 'name', 'kecamatan_id'))
-
-    if kab:
-        form.fields['kecamatan'].queryset = form.fields['kecamatan'].queryset.filter(kabupaten=kab)
-        form.fields['kios'].queryset = form.fields['kios'].queryset.filter(kecamatan__kabupaten=kab)
 
     return render(request, 'gudang/order_note_form.html', {
         'form': form,

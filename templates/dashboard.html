@@ -38,6 +38,7 @@
         </div>
     </div>
 
+    {% if user.is_superuser or 'Owner' in user_groups %}
     <div class="col-md-4 mb-3">
         <div class="card shadow-sm border-0 h-100">
             <div class="card-header bg-primary text-white d-flex justify-content-between align-items-center">
@@ -75,6 +76,7 @@
             </div>
         </div>
     </div>
+    {% endif %}
 </div>
 
 <div class="row">

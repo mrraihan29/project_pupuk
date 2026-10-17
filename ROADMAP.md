@@ -138,7 +138,7 @@
 | F3-09 | **Proses retur barang** | Catat pengembalian dari kios → restore stok fisik + kuota + adjust invoice | High |
 | F3-10 | **Void pembayaran** | Kemampuan membatalkan pembayaran yang salah catat (dengan approval Owner) | Medium |
 | F3-11 | **Kategori biaya fleksibel** | Tambah/edit kategori biaya operasional tanpa ubah kode (simpan di database) | Medium |
-| F3-12 | **Terms pembayaran per kios** | Set jatuh tempo berbeda per kios (7/14/30 hari) — sekarang hardcode 7 hari semua | Low |
+| F3-12 | **Terms pembayaran per kios** | Set jatuh tempo berbeda per kios (7/14/30 hari) — sekarang hardcode 3 hari semua | Low |
 
 ### 3.3 Laporan Lanjutan
 
@@ -207,7 +207,7 @@
 
 - **Stack**: Django 5.0, Python 3.11, PostgreSQL, Bootstrap 5.3
 - **Deploy**: Hostinger VPS via Coolify (Docker), auto-deploy dari GitHub
-- **Test Suite**: 11 unit test aktif, 99/99 E2E simulation passed
+- **Test Suite**: 34 unit test aktif, 99/99 E2E simulation passed
 - **Proteksi Stok**: DB constraint `quota_remaining >= 0`, `select_for_update` pada validasi, safety net di signal layer
 
 ---

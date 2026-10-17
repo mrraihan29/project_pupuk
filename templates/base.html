@@ -78,10 +78,12 @@
                         <i class="bi bi-chevron-right chevron"></i>
                     </button>
                     <div class="submenu" id="section-monitoring">
+                        {% if user.is_superuser or 'Owner' in user_groups %}
                         <a class="nav-link{% if current_url == 'stock_card_list' %} active{% endif %}" href="{% url 'stock_card_list' %}" title="Kartu Stok">
                             <i class="bi bi-clipboard-data"></i>
                             <span>Kartu Stok</span>
                         </a>
+                        {% endif %}
                         <a class="nav-link{% if current_url == 'raport_kios' %} active{% endif %}" href="{% url 'raport_kios' %}" title="Raport Kios">
                             <i class="bi bi-graph-up"></i>
                             <span>Raport Kios</span>

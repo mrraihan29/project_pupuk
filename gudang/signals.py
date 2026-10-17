@@ -13,12 +13,28 @@ from core.utils import get_price_for
 from core.models import KiosAllocation
 
 
-def _get_stock_balance(jenis_id, stock_type):
-    """Helper: hitung saldo stok terkini dari StockCard ledger."""
-    agg = StockCard.objects.filter(
-        jenis_pupuk_id=jenis_id, stock_type=stock_type
-    ).aggregate(total_in=Sum('qty_in'), total_out=Sum('qty_out'))
-    return (agg['total_in'] or Decimal('0')) - (agg['total_out'] or Decimal('0'))
+def lock_sales_orders(so_ids):
+    """Serialize stock writes per SO. Caller must be inside transaction.atomic().
+
+    Global lock order: SalesOrder rows (FOR NO KEY UPDATE, ascending pk) -> StockCard rows
+    per jenis (recompute_stock_balance) -> KiosAllocation (_apply_quota) -> SalesOrder again
+    in update_so_closure (already held). no_key=True because inserting a transfer/item takes
+    FOR KEY SHARE on its SO (FK check); plain FOR UPDATE would deadlock two such inserts.
+    """
+    ids = sorted({pk for pk in so_ids if pk})
+    if ids:
+        list(SalesOrder.objects.select_for_update(no_key=True).filter(pk__in=ids).order_by('pk'))
+
+
+def check_so_balance(so_id, stock_type, message=None):
+    """Per-SO stock rule: balance must stay >= 0. Caller holds the SO lock."""
+    so = SalesOrder.objects.get(pk=so_id)
+    if stock_type == 'VIRTUAL':
+        bal, label = so.get_virtual_balance(), 'virtual'
+    else:
+        bal, label = so.get_physical_balance(), 'fisik'
+    if bal < 0:
+        raise ValueError(message or f"Stok {label} SO {so.so_number} tidak cukup (kurang {-bal:,.2f} Ton).")
 
 
 def recompute_stock_balance(jenis_id, stock_type):
@@ -45,7 +61,7 @@ def update_so_closure(so):
         return
     try:
         with transaction.atomic():
-            so_ref = SalesOrder.objects.select_for_update().get(pk=so.pk)
+            so_ref = SalesOrder.objects.select_for_update(no_key=True).get(pk=so.pk)
             balance = so_ref.get_virtual_balance()
             should_close = balance <= Decimal('0')
             if so_ref.is_closed != should_close:
@@ -65,16 +81,12 @@ def update_stock_from_allocation(sender, instance, **kwargs):
     Update total 'Stok Virtual Masuk' di Kartu Stok milik SO tersebut.
     """
     so = instance.sales_order
-    
-    # 1. Hitung Ulang Total SO ini dari semua alokasinya
-    total_qty = so.allocations.aggregate(total=Sum('tonnage'))['total'] or Decimal('0')
-    
-    # 2. Cari atau Buat Kartu Stok untuk SO ini
-    # Kode Referensi: SO-{ID}
-    ref_code = f"SO-{so.id}"
-    
-    # Gunakan atomic transaction agar aman
+    ref_code = f"SO-{so.id}"  # Kode Referensi: SO-{ID}
+
     with transaction.atomic():
+        lock_sales_orders([so.pk])
+        # Hitung ulang total SO ini dari semua alokasinya (setelah lock)
+        total_qty = so.allocations.aggregate(total=Sum('tonnage'))['total'] or Decimal('0')
         card, created = StockCard.objects.get_or_create(
             reference_number=ref_code,
             transaction_type='IN_SO',
@@ -88,13 +100,16 @@ def update_stock_from_allocation(sender, instance, **kwargs):
                 'balance': 0 # Nanti dihitung ulang
             }
         )
-        
+
         # Jika update (bukan baru buat), update nilainya
         if not created:
+            lowered = total_qty < card.qty_in
             card.qty_in = total_qty
             card.date = so.date
             card.jenis_pupuk = so.jenis_pupuk # Jaga-jaga kalau SO ganti jenis
             card.save()
+            if lowered:  # total may never drop below what is already used
+                check_so_balance(so.pk, 'VIRTUAL', "Total SO tidak boleh kurang dari yang sudah terpakai.")
 
     recompute_stock_balance(so.jenis_pupuk_id, 'VIRTUAL')
     update_so_closure(so)
@@ -112,6 +127,7 @@ def cache_old_transfer(sender, instance, **kwargs):
             old = WarehouseTransfer.objects.get(pk=instance.pk)
             instance._old_trf_state = {
                 'source_so_id': old.source_so_id,
+                'tonnage': old.tonnage,
                 'jenis_id': old.source_so.jenis_pupuk_id if old.source_so else None,
             }
         except WarehouseTransfer.DoesNotExist:
@@ -125,15 +141,18 @@ def update_stock_from_transfer(sender, instance, created, **kwargs):
     1. Buat Kartu Stok VIRTUAL OUT (Mengurangi stok pabrik)
     2. Buat Kartu Stok PHYSICAL IN (Menambah stok gudang)
     """
-    # Safety net: cek sisa virtual balance sebelum create/update kartu stok
-    virtual_balance = instance.source_so.get_virtual_balance()
-    if created and virtual_balance < 0:
-        raise ValueError(
-            f"Stok virtual SO {instance.source_so.so_number} tidak cukup! "
-            f"Sisa: {virtual_balance + instance.tonnage:,.2f} Ton."
-        )
-
+    prev_trf = getattr(instance, '_old_trf_state', None)
     with transaction.atomic():
+        lock_sales_orders([instance.source_so_id, prev_trf and prev_trf['source_so_id']])
+        so_changed = prev_trf is not None and prev_trf['source_so_id'] != instance.source_so_id
+        # Directional: a write that only raises a balance must not fail on legacy negative balances.
+        if prev_trf is None or so_changed or instance.tonnage > prev_trf['tonnage']:
+            check_so_balance(instance.source_so_id, 'VIRTUAL')        # pulled more from the factory
+        if prev_trf is not None and not so_changed and instance.tonnage < prev_trf['tonnage']:
+            check_so_balance(instance.source_so_id, 'PHYSICAL')       # put less into the warehouse
+        if so_changed:
+            check_so_balance(prev_trf['source_so_id'], 'PHYSICAL')    # old SO lost its warehouse stock
+
         # KARTU 1: VIRTUAL OUT
         ref_v = f"TRF-{instance.id}-V"
         StockCard.objects.update_or_create(
@@ -164,27 +183,29 @@ def update_stock_from_transfer(sender, instance, created, **kwargs):
             }
         )
 
-    # Recompute OLD SO/jenis jika source_so berubah
-    prev_trf = getattr(instance, '_old_trf_state', None)
-    if prev_trf and prev_trf['source_so_id'] != instance.source_so_id:
-        if prev_trf['jenis_id']:
-            recompute_stock_balance(prev_trf['jenis_id'], 'VIRTUAL')
-            recompute_stock_balance(prev_trf['jenis_id'], 'PHYSICAL')
-        old_so = SalesOrder.objects.filter(pk=prev_trf['source_so_id']).first()
-        if old_so:
-            update_so_closure(old_so)
+        # Recompute OLD SO/jenis jika source_so berubah
+        if so_changed:
+            if prev_trf['jenis_id']:
+                recompute_stock_balance(prev_trf['jenis_id'], 'VIRTUAL')
+                recompute_stock_balance(prev_trf['jenis_id'], 'PHYSICAL')
+            old_so = SalesOrder.objects.filter(pk=prev_trf['source_so_id']).first()
+            if old_so:
+                update_so_closure(old_so)
 
-    recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'VIRTUAL')
-    recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'PHYSICAL')
-    update_so_closure(instance.source_so)
+        recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'VIRTUAL')
+        recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'PHYSICAL')
+        update_so_closure(instance.source_so)
 
 @receiver(post_delete, sender=WarehouseTransfer)
 def delete_stock_from_transfer(sender, instance, **kwargs):
     """Jika data transfer dihapus, hapus juga kartu stoknya"""
-    StockCard.objects.filter(reference_number__startswith=f"TRF-{instance.id}-").delete()
-    recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'VIRTUAL')
-    recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'PHYSICAL')
-    update_so_closure(instance.source_so)
+    with transaction.atomic():
+        lock_sales_orders([instance.source_so_id])
+        StockCard.objects.filter(reference_number__startswith=f"TRF-{instance.id}-").delete()
+        check_so_balance(instance.source_so_id, 'PHYSICAL')  # reject deleting an already-distributed transfer
+        recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'VIRTUAL')
+        recompute_stock_balance(instance.source_so.jenis_pupuk_id, 'PHYSICAL')
+        update_so_closure(instance.source_so)
 
 # ==========================================
 # C. OTOMATISASI DISTRIBUSI -> STOK KELUAR
@@ -394,27 +415,14 @@ def update_stock_from_distribution_item(sender, instance, created, **kwargs):
     pkp_date = dist.pkp_date or dist.date
 
     with transaction.atomic():
-        # ── VALIDASI STOK (Safety net) ──
+        # ── VALIDASI STOK (per SO, di bawah lock) ──
         prev = getattr(instance, '_old_state', None)
-        old_tonnage = prev['tonnage'] if prev else Decimal('0')
-        delta = instance.tonnage - old_tonnage
-
-        if delta > 0:
-            if instance.source_type == 'VIRTUAL' and instance.source_so:
-                vbal = instance.source_so.get_virtual_balance()
-                if created:
-                    pass  # get_virtual_balance sudah memperhitungkan item ini via query
-                if vbal < 0:
-                    raise ValueError(
-                        f"Stok virtual SO {instance.source_so.so_number} tidak cukup!"
-                    )
-            elif instance.source_type == 'PHYSICAL':
-                phys_bal = _get_stock_balance(instance.jenis_pupuk_id, 'PHYSICAL')
-                if phys_bal - delta < 0:
-                    raise ValueError(
-                        f"Stok fisik {instance.jenis_pupuk.code} tidak cukup! "
-                        f"Sisa: {phys_bal:,.2f} Ton, diminta tambahan {delta:,.2f} Ton."
-                    )
+        lock_sales_orders([instance.source_so_id, prev and prev['source_so_id']])
+        consumes_more = (prev is None or prev['source_so_id'] != instance.source_so_id
+                         or prev['source_type'] != instance.source_type
+                         or instance.tonnage > prev['tonnage'])
+        if consumes_more and instance.source_so_id:
+            check_so_balance(instance.source_so_id, instance.source_type)
 
         # ── 2. JIKA SOURCE == 'VIRTUAL' ──
         if instance.source_type == 'VIRTUAL':
@@ -508,18 +516,20 @@ def delete_stock_from_distribution_item(sender, instance, **kwargs):
     ref_virtual = f"SJ-{instance.distribution_id}-{instance.id}-V"
     ref_pin = f"SJ-{instance.distribution_id}-{instance.id}-P-IN"
     ref_pout = f"SJ-{instance.distribution_id}-{instance.id}-P-OUT"
-    StockCard.objects.filter(reference_number__in=[ref_virtual, ref_pin, ref_pout]).delete()
-    try:
-        with transaction.atomic():
-            if instance.source_type == 'VIRTUAL':
-                recompute_stock_balance(instance.jenis_pupuk_id, 'VIRTUAL')
-            recompute_stock_balance(instance.jenis_pupuk_id, 'PHYSICAL')
-            _apply_quota(instance.distribution, instance.jenis_pupuk_id, instance.tonnage)
-            if instance.source_type == 'VIRTUAL' and instance.source_so:
-                update_so_closure(instance.source_so)
-    except Exception as e:
-        import logging
-        logging.getLogger(__name__).error(
-            "Error saat restore kuota/stok untuk DistributionItem %s: %s",
-            instance.id, e
-        )
+    with transaction.atomic():
+        lock_sales_orders([instance.source_so_id])  # SO -> StockCard -> KiosAllocation order
+        StockCard.objects.filter(reference_number__in=[ref_virtual, ref_pin, ref_pout]).delete()
+        try:
+            with transaction.atomic():
+                if instance.source_type == 'VIRTUAL':
+                    recompute_stock_balance(instance.jenis_pupuk_id, 'VIRTUAL')
+                recompute_stock_balance(instance.jenis_pupuk_id, 'PHYSICAL')
+                _apply_quota(instance.distribution, instance.jenis_pupuk_id, instance.tonnage)
+                if instance.source_type == 'VIRTUAL' and instance.source_so:
+                    update_so_closure(instance.source_so)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).error(
+                "Error saat restore kuota/stok untuk DistributionItem %s: %s",
+                instance.id, e
+            )

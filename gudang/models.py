@@ -6,7 +6,7 @@ from django.utils import timezone
 from django.db.models import Sum
 
 # Mengambil Model dari Core yang baru saja kita sepakati
-from core.models import JenisPupuk, Kecamatan, Kios, Armada, KiosAllocation
+from core.models import JenisPupuk, Kecamatan, Kios, Armada, KiosAllocation, positive_decimal
 
 # ==========================================
 # 1. SALES ORDER (PENEBUSAN / STOK VIRTUAL)
@@ -90,7 +90,7 @@ class SalesOrderAllocation(models.Model):
     """
     sales_order = models.ForeignKey(SalesOrder, on_delete=models.CASCADE, related_name="allocations")
     kecamatan = models.ForeignKey(Kecamatan, on_delete=models.PROTECT, verbose_name="Alokasi Kecamatan")
-    tonnage = models.DecimalField("Jumlah (Ton)", max_digits=10, decimal_places=2)
+    tonnage = models.DecimalField("Jumlah (Ton)", max_digits=10, decimal_places=2, validators=[positive_decimal])
 
     def __str__(self):
         return f"{self.kecamatan.name}: {self.tonnage} Ton"
@@ -98,6 +98,9 @@ class SalesOrderAllocation(models.Model):
     class Meta:
         verbose_name = "Rincian Alokasi SO"
         verbose_name_plural = "Rincian Alokasi SO"
+        constraints = [
+            models.CheckConstraint(check=models.Q(tonnage__gt=Decimal('0')), name='so_allocation_tonnage_positive'),
+        ]
 
 
 # ==========================================
@@ -111,7 +114,7 @@ class WarehouseTransfer(models.Model):
     source_so = models.ForeignKey(SalesOrder, on_delete=models.PROTECT, verbose_name="Sumber SO", related_name="transfers")
     date = models.DateField("Tanggal Masuk Gudang", default=timezone.now)
     
-    tonnage = models.DecimalField("Jumlah Ditarik (Ton)", max_digits=10, decimal_places=2)
+    tonnage = models.DecimalField("Jumlah Ditarik (Ton)", max_digits=10, decimal_places=2, validators=[positive_decimal])
     reference_code = models.CharField("No. Surat Jalan Pabrik", max_length=50, blank=True, help_text="Nomor referensi pengiriman dari pabrik ke gudang kita")
     
     notes = models.TextField("Catatan", blank=True)
@@ -123,6 +126,9 @@ class WarehouseTransfer(models.Model):
     class Meta:
         verbose_name = "Stok Masuk Gudang (Fisik)"
         verbose_name_plural = "Stok Masuk Gudang (Fisik)"
+        constraints = [
+            models.CheckConstraint(check=models.Q(tonnage__gt=Decimal('0')), name='transfer_tonnage_positive'),
+        ]
 
     def clean(self):
         """
@@ -131,6 +137,8 @@ class WarehouseTransfer(models.Model):
         """
         if not self.source_so_id:
             return # Skip validation if SO not selected yet
+        if self.tonnage is None:
+            return # Field validation reports the blank tonnage
 
         # Ambil sisa saldo virtual SAAT INI
         remaining = self.source_so.get_virtual_balance()
@@ -183,7 +191,7 @@ class Distribution(models.Model):
     # - Jika PHYSICAL: User wajib pilih manual.
     jenis_pupuk = models.ForeignKey(JenisPupuk, on_delete=models.PROTECT, verbose_name="Jenis Pupuk")
     
-    tonnage = models.DecimalField("Jumlah Kirim (Ton)", max_digits=10, decimal_places=2)
+    tonnage = models.DecimalField("Jumlah Kirim (Ton)", max_digits=10, decimal_places=2, validators=[positive_decimal])
     
     # Snapshot Data Armada (Agar history aman jika Master Armada berubah/dihapus)
     driver_name_snapshot = models.CharField("Nama Supir (Saat Kirim)", max_length=100, blank=True)
@@ -219,45 +227,6 @@ class Distribution(models.Model):
         if self.source_type == 'VIRTUAL' and not self.source_so:
             raise ValidationError({'source_so': "Jika sumber stok adalah 'Langsung Pabrik', Anda WAJIB memilih Nomor SO!"})
         
-        # Validasi 2: Cek Kecukupan Stok Virtual
-        if self.source_type == 'VIRTUAL' and self.source_so:
-            remaining = self.source_so.get_virtual_balance()
-            
-            # Handle Edit Logic
-            if self.pk:
-                try:
-                    old_record = Distribution.objects.get(pk=self.pk)
-                    # Kembalikan stok lama ke perhitungan
-                    if old_record.source_type == 'VIRTUAL' and old_record.source_so == self.source_so:
-                        remaining += old_record.tonnage
-                except Distribution.DoesNotExist:
-                    pass
-
-            if self.tonnage > remaining:
-                raise ValidationError({'tonnage': f"Stok Virtual SO {self.source_so.so_number} tidak cukup! Sisa: {remaining:,.2f} Ton."})
-        
-        # Validasi 3: Cek Kecukupan Stok Fisik
-        if self.source_type == 'PHYSICAL':
-            # Logic Cek Stok Fisik (Agak berat query-nya, kita gunakan helper function dari StockCard nanti)
-            # Untuk sekarang kita skip validasi fisik di level Model clean() agar tidak circular import atau query berat.
-            # Validasi fisik sebaiknya dilakukan di Form/View.
-            agg = StockCard.objects.filter(jenis_pupuk=self.jenis_pupuk, stock_type='PHYSICAL').aggregate(
-                total_in=Sum('qty_in'),
-                total_out=Sum('qty_out'),
-            )
-            physical_remaining = (agg['total_in'] or Decimal('0')) - (agg['total_out'] or Decimal('0'))
-
-            if self.pk:
-                try:
-                    old_record = Distribution.objects.get(pk=self.pk)
-                    if old_record.source_type == 'PHYSICAL' and old_record.jenis_pupuk_id == self.jenis_pupuk_id:
-                        physical_remaining += old_record.tonnage
-                except Distribution.DoesNotExist:
-                    pass
-
-            if self.tonnage and self.tonnage > physical_remaining:
-                raise ValidationError({'tonnage': f"Stok fisik tidak cukup. Sisa {physical_remaining:,.2f} Ton untuk {self.jenis_pupuk.code}."})
-
         # Validasi 4: Cek kuota kios (alokasi tahunan)
         alloc = KiosAllocation.objects.filter(
             kios=self.kios,
@@ -293,6 +262,9 @@ class Distribution(models.Model):
         verbose_name = "Distribusi / Surat Jalan"
         verbose_name_plural = "Distribusi / Surat Jalan"
         ordering = ['-date', '-created_at']
+        constraints = [
+            models.CheckConstraint(check=models.Q(tonnage__gt=Decimal('0')), name='distribution_tonnage_positive'),
+        ]
 
 
 class DistributionItem(models.Model):
@@ -302,7 +274,7 @@ class DistributionItem(models.Model):
     source_type = models.CharField("Sumber Stok", max_length=10, choices=Distribution.SOURCE_CHOICES, default='VIRTUAL')
     source_so = models.ForeignKey(SalesOrder, on_delete=models.PROTECT, null=True, blank=True, verbose_name="Ambil dari SO", related_name='distribution_items')
     order_item = models.ForeignKey('gudang.OrderNoteItem', on_delete=models.SET_NULL, null=True, blank=True, related_name='deliveries')
-    tonnage = models.DecimalField("Jumlah Kirim (Ton)", max_digits=10, decimal_places=2)
+    tonnage = models.DecimalField("Jumlah Kirim (Ton)", max_digits=10, decimal_places=2, validators=[positive_decimal])
 
     # Harga terkunci saat transaksi (price locking / historical cost)
     # Diisi otomatis oleh signal saat item disimpan pertama kali.
@@ -326,6 +298,9 @@ class DistributionItem(models.Model):
     class Meta:
         verbose_name = "Detail Distribusi"
         verbose_name_plural = "Detail Distribusi"
+        constraints = [
+            models.CheckConstraint(check=models.Q(tonnage__gt=Decimal('0')), name='distribution_item_tonnage_positive'),
+        ]
 
 
 # ==========================================
@@ -423,7 +398,7 @@ class OrderNote(models.Model):
 class OrderNoteItem(models.Model):
     order = models.ForeignKey(OrderNote, on_delete=models.CASCADE, related_name='items')
     jenis_pupuk = models.ForeignKey(JenisPupuk, on_delete=models.PROTECT, verbose_name="Jenis Pupuk")
-    tonnage = models.DecimalField("Jumlah (Ton)", max_digits=10, decimal_places=2)
+    tonnage = models.DecimalField("Jumlah (Ton)", max_digits=10, decimal_places=2, validators=[positive_decimal])
 
     # Referensi opsional untuk upgrade di masa depan
     linked_sales_order = models.ForeignKey(SalesOrder, on_delete=models.SET_NULL, null=True, blank=True, related_name='order_note_items')
@@ -452,6 +427,9 @@ class OrderNoteItem(models.Model):
     class Meta:
         verbose_name = "Item Catatan Order"
         verbose_name_plural = "Item Catatan Order"
+        constraints = [
+            models.CheckConstraint(check=models.Q(tonnage__gt=Decimal('0')), name='order_note_item_tonnage_positive'),
+        ]
 
     def __str__(self):
         return f"{self.jenis_pupuk.code} - {self.tonnage} Ton"

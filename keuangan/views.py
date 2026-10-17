@@ -21,6 +21,13 @@ from core.decorators import owner_required
 # ==========================================
 # 1. INVOICE & PAYMENT (PIUTANG)
 # ==========================================
+def _invoice_outside_scope(request, invoice) -> bool:
+    """True when a non-superuser must not touch this invoice (other or missing kabupaten)."""
+    if request.user.is_superuser:
+        return False
+    return invoice.distribution.kios.kecamatan.kabupaten_id != get_scope_kabupaten(request).pk
+
+
 @login_required
 def invoice_list(request):
     kab = get_scope_kabupaten(request)
@@ -99,13 +106,9 @@ def invoice_list(request):
 @login_required
 def payment_create(request, pk):
     invoice = get_object_or_404(Invoice, pk=pk)
-    # Scope check: non-superuser hanya bisa bayar invoice kabupaten sendiri
-    if not request.user.is_superuser:
-        kab = get_scope_kabupaten(request)
-        inv_kab = getattr(getattr(getattr(invoice.distribution.kios, 'kecamatan', None), 'kabupaten', None), 'pk', None)
-        if kab and inv_kab and kab.pk != inv_kab:
-            messages.error(request, "Anda tidak memiliki akses ke invoice ini.")
-            return redirect('invoice_list')
+    if _invoice_outside_scope(request, invoice):
+        messages.error(request, "Anda tidak memiliki akses ke invoice ini.")
+        return redirect('invoice_list')
 
     if request.method == 'POST':
         form = PaymentForm(request.POST, request.FILES, invoice=invoice)
@@ -136,13 +139,9 @@ def payment_void(request, pk):
     payment = get_object_or_404(Payment, pk=pk)
     invoice = payment.invoice
 
-    # Scope check
-    if not request.user.is_superuser:
-        kab = get_scope_kabupaten(request)
-        inv_kab = getattr(getattr(getattr(invoice.distribution.kios, 'kecamatan', None), 'kabupaten', None), 'pk', None)
-        if kab and inv_kab and kab.pk != inv_kab:
-            messages.error(request, "Anda tidak memiliki akses ke pembayaran ini.")
-            return redirect('invoice_list')
+    if _invoice_outside_scope(request, invoice):
+        messages.error(request, "Anda tidak memiliki akses ke pembayaran ini.")
+        return redirect('invoice_list')
 
     if payment.status == 'VOID':
         messages.warning(request, "Pembayaran ini sudah dibatalkan sebelumnya.")
@@ -366,8 +365,12 @@ def get_armada_history(request):
         kategori_utama='ARMADA',
         status='SELESAI',
         armada_id=armada_id
-    ).order_by('-tanggal')[:5]
-    
+    )
+    kab = get_scope_kabupaten(request)
+    if kab:
+        history = history.filter(kabupaten=kab)
+    history = history.order_by('-tanggal')[:5]
+
     data = [{
         'tanggal': h.tanggal.strftime('%d/%m/%Y'),
         'keterangan': h.deskripsi,
@@ -383,10 +386,7 @@ def print_invoice(request, pk):
     View khusus cetak Invoice.
     """
     inv = get_object_or_404(Invoice, pk=pk)
-    # Scope check: pastikan user hanya bisa cetak invoice kabupaten sendiri
-    kab = get_scope_kabupaten(request)
-    inv_kab = getattr(getattr(getattr(inv.distribution.kios, 'kecamatan', None), 'kabupaten', None), 'pk', None)
-    if kab and inv_kab and kab.pk != inv_kab:
+    if _invoice_outside_scope(request, inv):
         messages.error(request, "Akses ditolak: invoice bukan milik kabupaten Anda.")
         return redirect('invoice_list')
     kab_obj = getattr(getattr(inv.distribution.kios, 'kecamatan', None), 'kabupaten', None)

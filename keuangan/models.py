@@ -2,7 +2,7 @@ from django.db import models
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 # Import Armada untuk relasi Kartu Kontrol
-from core.models import Armada, Kabupaten 
+from core.models import Armada, Kabupaten, positive_decimal
 from decimal import Decimal
 
 # ==========================================
@@ -30,7 +30,7 @@ class BiayaOperasional(models.Model):
     kabupaten = models.ForeignKey(Kabupaten, on_delete=models.PROTECT, null=True, blank=True, related_name='ops_list')
     
     deskripsi = models.TextField("Keterangan Detail", max_length=255)
-    nominal = models.DecimalField("Jumlah (Rp)", max_digits=15, decimal_places=2)
+    nominal = models.DecimalField("Jumlah (Rp)", max_digits=15, decimal_places=2, validators=[positive_decimal])
     bukti_foto = models.ImageField(upload_to='keuangan/bukti/', null=True, blank=True)
     
     # RESTORASI FITUR: Status Approval
@@ -47,6 +47,9 @@ class BiayaOperasional(models.Model):
     class Meta:
         verbose_name_plural = "Biaya Operasional"
         ordering = ['-tanggal', '-created_at']
+        constraints = [
+            models.CheckConstraint(check=models.Q(nominal__gt=Decimal('0')), name='biaya_nominal_positive'),
+        ]
 
 # ==========================================
 # 2. INVOICE (TIDAK ADA PERUBAHAN)
@@ -98,7 +101,7 @@ class Payment(models.Model):
 
     invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name='payments')
     date = models.DateField("Tanggal Bayar", default=timezone.now)
-    amount = models.DecimalField("Jumlah Bayar", max_digits=15, decimal_places=2)
+    amount = models.DecimalField("Jumlah Bayar", max_digits=15, decimal_places=2, validators=[positive_decimal])
     method = models.CharField("Metode", max_length=50, default="Transfer Bank")
     proof = models.ImageField("Bukti Transfer", upload_to='keuangan/payment/', null=True, blank=True)
     notes = models.TextField("Catatan", blank=True, null=True)
@@ -107,6 +110,11 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"Pay {self.invoice.inv_number}"
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(check=models.Q(amount__gt=Decimal('0')), name='payment_amount_positive'),
+        ]
 
     def clean(self):
         # SAFEGUARD: Cek apakah invoice sudah terhubung

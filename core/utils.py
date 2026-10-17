@@ -1,9 +1,12 @@
 from typing import Optional
+from django.core.exceptions import PermissionDenied
 from django.db.models import QuerySet
 from django.contrib.auth import get_user_model
 from .models import Kabupaten, JenisPupuk, FertilizerPrice, CompanyProfile
 
 User = get_user_model()
+
+NO_KABUPATEN_MESSAGE = "Akun Anda belum terhubung ke kabupaten. Hubungi admin."
 
 
 def get_user_kabupaten(user: User):
@@ -26,7 +29,10 @@ def get_scope_kabupaten(request) -> Optional[Kabupaten]:
     if not user or not user.is_authenticated:
         return None
     if not user.is_superuser:
-        return get_user_kabupaten(user)
+        kab = get_user_kabupaten(user)
+        if kab is None:
+            raise PermissionDenied(NO_KABUPATEN_MESSAGE)
+        return kab
     kab_id = request.GET.get('kabupaten')
     if kab_id:
         try:
@@ -42,11 +48,11 @@ def scope_by_kabupaten(qs: QuerySet, user: User, kabupaten_field: str = 'kabupat
     kabupaten_field: dotted lookup string pointing to kabupaten on the target model (e.g., 'kecamatan__kabupaten').
     Superusers are not restricted.
     """
-    if not qs or not user or not user.is_authenticated or user.is_superuser:
+    if not user or not user.is_authenticated or user.is_superuser:
         return qs
     kab = get_user_kabupaten(user)
     if not kab:
-        return qs
+        return qs.none()  # fail closed: no kabupaten means no data
     return qs.filter(**{kabupaten_field: kab})
 
 
