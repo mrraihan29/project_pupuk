@@ -207,7 +207,7 @@
 
 - **Stack**: Django 5.0, Python 3.11, PostgreSQL, Bootstrap 5.3
 - **Deploy**: Hostinger VPS via Coolify (Docker), auto-deploy dari GitHub
-- **Test Suite**: 34 unit test aktif, 99/99 E2E simulation passed
+- **Test Suite**: 39 unit test aktif, 99/99 E2E simulation passed
 - **Proteksi Stok**: DB constraint `quota_remaining >= 0`, `select_for_update` pada validasi, safety net di signal layer
 
 ---

@@ -6,7 +6,7 @@ from django.utils import timezone
 from django.db.models import Sum
 
 # Mengambil Model dari Core yang baru saja kita sepakati
-from core.models import JenisPupuk, Kecamatan, Kios, Armada, KiosAllocation, positive_decimal
+from core.models import JenisPupuk, Kecamatan, Kios, Armada, positive_decimal
 
 # ==========================================
 # 1. SALES ORDER (PENEBUSAN / STOK VIRTUAL)
@@ -226,34 +226,6 @@ class Distribution(models.Model):
         # Validasi 1: Konsistensi Sumber Stok
         if self.source_type == 'VIRTUAL' and not self.source_so:
             raise ValidationError({'source_so': "Jika sumber stok adalah 'Langsung Pabrik', Anda WAJIB memilih Nomor SO!"})
-        
-        # Validasi 4: Cek kuota kios (alokasi tahunan)
-        alloc = KiosAllocation.objects.filter(
-            kios=self.kios,
-            jenis_pupuk=self.jenis_pupuk,
-            year=self.date.year
-        ).first()
-
-        if not alloc:
-            raise ValidationError({'kios': f"Belum ada alokasi {self.jenis_pupuk.code} untuk tahun {self.date.year} di kios ini."})
-
-        remaining_quota = alloc.quota_remaining
-
-        # Jika edit dan alokasi tidak berubah, kembalikan tonase lama ke sisa saat validasi
-        if self.pk:
-            try:
-                old = Distribution.objects.get(pk=self.pk)
-                if (
-                    old.kios_id == self.kios_id and
-                    old.jenis_pupuk_id == self.jenis_pupuk_id and
-                    old.date.year == self.date.year
-                ):
-                    remaining_quota += old.tonnage
-            except Distribution.DoesNotExist:
-                pass
-
-        if self.tonnage and self.tonnage > remaining_quota:
-            raise ValidationError({'tonnage': f"Kuota tersisa {remaining_quota:,.2f} Ton untuk {self.jenis_pupuk.code} tahun {self.date.year}."})
 
     def __str__(self):
         return f"{self.no_surat_jalan} - {self.kios.name}"

@@ -333,12 +333,14 @@ def _save_error(exc):
     return f"Gagal Simpan: {exc}"
 
 
-def validate_distribution_items(kios, dist_date, items_clean, existing_items=None):
+def validate_distribution_items(kios, dist_date, items_clean, existing_items=None, old_kios_id=None, old_year=None):
     """Validasi stok virtual/fisik, kuota kios, dan harga master untuk kumpulan item.
     
     Args:
         existing_items: List of existing DistributionItem objects (for edit mode).
                         Their tonnage will be added back to balances before checking.
+        old_kios_id, old_year: kios/year of the SJ as loaded from the DB (before the form mutated it);
+                        quota is added back only when they equal the new kios/year.
     """
     if not items_clean:
         raise ValidationError("Minimal 1 item pupuk diperlukan.")
@@ -363,10 +365,6 @@ def validate_distribution_items(kios, dist_date, items_clean, existing_items=Non
 
     # EDIT MODE: Add back old items' values to balances
     if existing_items:
-        old_dist = existing_items[0].distribution
-        old_kios = old_dist.kios
-        old_year = old_dist.date.year
-
         for old_item in existing_items:
             # Stock balances (global) — always add back
             if old_item.source_type == 'VIRTUAL' and old_item.source_so:
@@ -381,7 +379,7 @@ def validate_distribution_items(kios, dist_date, items_clean, existing_items=Non
                 physical_balance[so_id] += old_item.tonnage
 
             # Quota: only add back if same kios and year
-            if old_kios == kios and old_year == dist_date.year:
+            if old_kios_id == kios.pk and old_year == dist_date.year:
                 qkey = (old_item.jenis_pupuk_id, dist_date.year)
                 if qkey not in quota_balance:
                     alloc = KiosAllocation.objects.filter(
@@ -602,6 +600,7 @@ def distribution_create(request):
 def distribution_edit(request, pk):
     """Edit Distribusi / Surat Jalan (superadmin only)."""
     dist = get_object_or_404(Distribution, pk=pk)
+    old_kios_id, old_year = dist.kios_id, dist.date.year  # before the form mutates dist
     kab = get_scope_kabupaten(request)
 
     # SO queryset: open SOs + SOs already referenced by this distribution's items
@@ -649,10 +648,6 @@ def distribution_edit(request, pk):
                 messages.error(request, "Minimal satu item pupuk diperlukan.")
             else:
                 try:
-                    # Snapshot kios/year SEBELUM form.save() mengubah instance
-                    old_kios_id = dist.kios_id
-                    old_year = dist.date.year
-
                     with transaction.atomic():
                         lock_sales_orders(
                             [f['source_so'].pk for f in items_clean if f.get('source_so')]
@@ -663,6 +658,8 @@ def distribution_edit(request, pk):
                             form.cleaned_data['date'],
                             items_clean,
                             existing_items=existing_items,
+                            old_kios_id=old_kios_id,
+                            old_year=old_year,
                         )
                         dist_obj = form.save(commit=False)
                         first = items_clean[0]

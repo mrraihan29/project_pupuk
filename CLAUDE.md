@@ -11,7 +11,7 @@ Django monolith (server-rendered) for a fertilizer distributor (CV): penebusan f
 ## Commands (Windows, venv in `.venv/`)
 - Run: `.venv\Scripts\python manage.py runserver` (needs `.env` with `SECRET_KEY`, `DEBUG=True`, `DB_*`).
 - Check: `.venv\Scripts\python manage.py check`
-- Tests (bash, local Postgres via pgpass; never the `.env` host): `DB_HOST=localhost DB_PORT=5432 DB_USER=postgres DB_PASSWORD= DB_NAME=simdp_local .venv/Scripts/python.exe manage.py test` (34 tests: `gudang/tests.py`, `gudang/test_so_lock.py`, `keuangan/tests.py`, `core/test_scope.py`, `core/test_positive.py`).
+- Tests (bash, local Postgres via pgpass; never the `.env` host): `DB_HOST=localhost DB_PORT=5432 DB_USER=postgres DB_PASSWORD= DB_NAME=simdp_local .venv/Scripts/python.exe manage.py test` (39 tests: `gudang/tests.py`, `gudang/test_so_lock.py`, `keuangan/tests.py`, `core/test_scope.py`, `core/test_positive.py`).
 - NEVER run the root scripts `setup_master_data.py` / `simulation_*.py` against a real DB: they assume `manage.py flush` and create `admin/admin123`.
 
 ## Layout
